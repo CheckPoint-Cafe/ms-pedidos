@@ -1,6 +1,10 @@
 target
 data
 .git
+.github
 .idea
 .vscode
 *.log
+*.md
+Dockerfile
+.dockerignore
