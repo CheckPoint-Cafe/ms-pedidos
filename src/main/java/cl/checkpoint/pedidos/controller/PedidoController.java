@@ -1,8 +1,10 @@
 package cl.checkpoint.pedidos.controller;
 
+import cl.checkpoint.pedidos.dto.CambioEstadoRequest;
 import cl.checkpoint.pedidos.model.Pedido;
 import cl.checkpoint.pedidos.service.PedidoService;
 import org.springframework.web.bind.annotation.*;
+import jakarta.validation.Valid;
 import org.springframework.http.*;
 import java.util.List;
 
@@ -34,6 +36,11 @@ public class PedidoController {
     @PutMapping("/{id}")
     public Pedido actualizar(@PathVariable Long id, @RequestBody Pedido item) {
         return service.actualizar(id, item);
+    }
+
+    @PatchMapping("/{id}/estado")
+    public Pedido cambiarEstado(@PathVariable Long id, @Valid @RequestBody CambioEstadoRequest req) {
+        return service.cambiarEstado(id, req.estado());
     }
 
     @DeleteMapping("/{id}")

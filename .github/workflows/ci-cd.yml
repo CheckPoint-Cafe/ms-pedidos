@@ -1,0 +1,134 @@
+# CI/CD de ms-pedidos: build + test -> imagen Docker en ECR -> rolling update en Docker Swarm (AWS)
+name: CI/CD ms-pedidos
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  SERVICE: ms-pedidos
+  AWS_REGION: us-east-1
+  STACK_NAME: checkpoint-base
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-test:
+    name: Build y pruebas
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - name: Compilar y ejecutar pruebas
+        run: mvn -B verify
+      - name: Publicar reportes de pruebas
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: target/surefire-reports/
+          if-no-files-found: ignore
+
+  docker:
+    name: Imagen Docker -> ECR
+    needs: build-test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Credenciales AWS (Learner Lab)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Login en Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Nombre de la imagen
+        id: meta
+        run: echo "image=${{ steps.ecr.outputs.registry }}/checkpoint/${SERVICE}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build y push (tags sha + latest)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ github.sha }}
+            ${{ steps.meta.outputs.image }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Escaneo de vulnerabilidades (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        continue-on-error: true
+        with:
+          image-ref: ${{ steps.meta.outputs.image }}:${{ github.sha }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+
+  deploy:
+    name: Despliegue en Docker Swarm
+    needs: docker
+    runs-on: ubuntu-latest
+    environment: produccion
+    steps:
+      - name: Credenciales AWS (Learner Lab)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Datos del entorno (stack checkpoint-base)
+        id: env
+        run: |
+          out() { aws cloudformation describe-stacks --stack-name "$STACK_NAME" --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+          echo "manager=$(out ManagerPublicIp)" >> "$GITHUB_OUTPUT"
+          echo "api=$(out ApiUrl)" >> "$GITHUB_OUTPUT"
+          echo "registry=$(out RegistryUri)" >> "$GITHUB_OUTPUT"
+      - name: Llave SSH
+        run: |
+          install -m 700 -d ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/labsuser.pem
+          chmod 600 ~/.ssh/labsuser.pem
+      - name: Rolling update del servicio
+        env:
+          MANAGER: ${{ steps.env.outputs.manager }}
+          REGISTRY: ${{ steps.env.outputs.registry }}
+          IMAGE: ${{ needs.docker.outputs.image }}:${{ github.sha }}
+        run: |
+          ssh -i ~/.ssh/labsuser.pem -o StrictHostKeyChecking=no ec2-user@"$MANAGER" "set -e
+            aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin $REGISTRY
+            docker service inspect checkpoint_${SERVICE} >/dev/null 2>&1 || { echo 'El stack no esta desplegado: ejecuta primero el pipeline de checkpoint-infra'; exit 1; }
+            docker service update --with-registry-auth --image $IMAGE checkpoint_${SERVICE}
+            docker service ps checkpoint_${SERVICE} --filter desired-state=running"
+      - name: Prueba de humo a traves del API Gateway
+        env:
+          API_URL: ${{ steps.env.outputs.api }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+        run: |
+          for i in $(seq 1 20); do
+            TOKEN=$(curl -fsS -X POST "$API_URL/api/auth/login" -H 'Content-Type: application/json' \
+              -d "{\"username\":\"admin\",\"password\":\"$ADMIN_PASSWORD\"}" | jq -r .access_token) && break
+            echo "Esperando servicio..."; sleep 10
+          done
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$API_URL/api/pedidos")
+          echo "GET /api/pedidos -> HTTP $code"
+          test "$code" = "200"
