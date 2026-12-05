@@ -17,9 +17,10 @@ public class PedidoController {
         this.service = service;
     }
 
+    /** GET /api/pedidos o /api/pedidos?clienteId=1 */
     @GetMapping
-    public List<Pedido> listar() {
-        return service.listar();
+    public List<Pedido> listar(@RequestParam(required = false) Long clienteId) {
+        return service.listar(clienteId);
     }
 
     @GetMapping("/{id}")
@@ -29,12 +30,12 @@ public class PedidoController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public Pedido crear(@RequestBody Pedido item) {
+    public Pedido crear(@Valid @RequestBody Pedido item) {
         return service.crear(item);
     }
 
     @PutMapping("/{id}")
-    public Pedido actualizar(@PathVariable Long id, @RequestBody Pedido item) {
+    public Pedido actualizar(@PathVariable Long id, @Valid @RequestBody Pedido item) {
         return service.actualizar(id, item);
     }
 
