@@ -56,6 +56,9 @@ public class PedidoEventPublisher {
         evento.put("clienteId", pedido.getClienteId());
         evento.put("producto", pedido.getProducto());
         evento.put("cantidad", pedido.getCantidad());
+        evento.put("detalles", pedido.getDetalles().stream()
+                .map(d -> Map.of("producto", d.getProducto(), "cantidad", d.getCantidad()))
+                .toList());
         evento.put("fecha", Instant.now().toString());
         try {
             String body = mapper.writeValueAsString(evento);
